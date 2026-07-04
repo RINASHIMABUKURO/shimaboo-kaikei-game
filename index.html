@@ -1,0 +1,1692 @@
+<title>しまぶーの「会計インベーダー」</title>
+<style>
+  @font-face {
+    font-family: 'GameUI';
+    src: local('Hiragino Kaku Gothic ProN'), local('Yu Gothic UI'), local('Meiryo'), local('sans-serif');
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0B1A2E;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    min-height: 100vh; overflow: hidden;
+    font-family: 'GameUI', sans-serif;
+    user-select: none; -webkit-user-select: none;
+  }
+  #wrap {
+    position: relative;
+    width: min(100vw, 480px);
+    aspect-ratio: 9/16;
+    max-height: 100vh;
+  }
+  canvas {
+    display: block; width: 100%; height: 100%;
+    border-radius: 4px;
+    image-rendering: crisp-edges;
+  }
+  #mobile-controls {
+    position: absolute; bottom: 8px; left: 0; right: 0;
+    display: flex; justify-content: space-between;
+    padding: 0 12px; pointer-events: none;
+    opacity: 0;
+  }
+  @media (hover: none) and (pointer: coarse) {
+    #mobile-controls { opacity: 1; }
+  }
+  .ctrl-btn {
+    pointer-events: auto;
+    width: 64px; height: 64px; border-radius: 50%;
+    background: rgba(255,255,255,0.15);
+    border: 2px solid rgba(255,255,255,0.3);
+    color: #fff; font-size: 28px;
+    display: flex; align-items: center; justify-content: center;
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    touch-action: none;
+  }
+  .ctrl-btn:active { background: rgba(255,255,255,0.3); }
+  .ctrl-group { display: flex; gap: 8px; }
+</style>
+
+<div id="wrap">
+  <canvas id="game"></canvas>
+  <div id="mobile-controls">
+    <div class="ctrl-group">
+      <button class="ctrl-btn" id="btn-left">◀</button>
+      <button class="ctrl-btn" id="btn-right">▶</button>
+    </div>
+    <button class="ctrl-btn" id="btn-fire">🐷</button>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = 480, H = 854;
+canvas.width = W; canvas.height = H;
+
+// ===== AUDIO SYSTEM =====
+let audioCtx = null;
+let bgmSource = null;
+let bgmGain = null;
+let bgmBuffer = null;
+let audioReady = false;
+
+function initAudio() {
+  if (audioCtx) return;
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  bgmGain = audioCtx.createGain();
+  bgmGain.gain.value = 0.12;
+  bgmGain.connect(audioCtx.destination);
+  buildBGM();
+  audioReady = true;
+}
+
+function buildBGM() {
+  // Ryukyu scale: C E F G B
+  const scale = [261.63, 329.63, 349.23, 392.00, 493.88];
+  const bassScale = [130.81, 164.81, 174.61, 196.00, 246.94];
+  // Melody: 32 eighth notes (scale index, -1 = rest)
+  const mel = [0,0,1,2, 3,-1,4,3, 2,1,0,-1, 1,2,1,0, 0,1,2,3, 4,3,2,-1, 1,0,1,2, 3,2,1,0];
+  // Bass: follows root per 4 notes
+  const bas = [0,0,0,0, 3,3,3,3, 2,2,2,2, 0,0,0,0, 0,0,0,0, 4,4,4,4, 2,2,2,2, 0,0,0,0];
+
+  const bpm = 140;
+  const noteLen = 60 / bpm / 2; // eighth note duration
+  const sr = audioCtx.sampleRate;
+  const totalSamples = Math.floor(mel.length * noteLen * sr);
+  const buffer = audioCtx.createBuffer(2, totalSamples, sr);
+  const L = buffer.getChannelData(0);
+  const R = buffer.getChannelData(1);
+
+  for (let n = 0; n < mel.length; n++) {
+    const start = Math.floor(n * noteLen * sr);
+    const dur = Math.floor(noteLen * sr);
+    // Melody
+    if (mel[n] >= 0) {
+      const freq = scale[mel[n]];
+      for (let i = 0; i < dur; i++) {
+        const t = i / sr;
+        const env = Math.min(1, t / 0.008) * Math.max(0, 1 - t / (noteLen * 0.9));
+        const v = (Math.sin(2 * Math.PI * freq * t) * 0.5 +
+                   Math.sin(2 * Math.PI * freq * 2 * t) * 0.15 +
+                   Math.sin(2 * Math.PI * freq * 3 * t) * 0.05) * env * 0.35;
+        if (start + i < totalSamples) {
+          L[start + i] += v;
+          R[start + i] += v;
+        }
+      }
+    }
+    // Bass
+    if (bas[n] >= 0) {
+      const freq = bassScale[bas[n]];
+      for (let i = 0; i < dur; i++) {
+        const t = i / sr;
+        const env = Math.min(1, t / 0.01) * Math.max(0, 1 - t / (noteLen * 0.95));
+        const v = Math.sin(2 * Math.PI * freq * t) * env * 0.2;
+        if (start + i < totalSamples) {
+          L[start + i] += v;
+          R[start + i] += v;
+        }
+      }
+    }
+  }
+  bgmBuffer = buffer;
+}
+
+function startBGM() {
+  if (!audioCtx || !bgmBuffer) return;
+  stopBGM();
+  bgmSource = audioCtx.createBufferSource();
+  bgmSource.buffer = bgmBuffer;
+  bgmSource.loop = true;
+  bgmSource.connect(bgmGain);
+  bgmSource.start();
+}
+
+function stopBGM() {
+  if (bgmSource) { try { bgmSource.stop(); } catch(e) {} bgmSource = null; }
+}
+
+function playSFX(type) {
+  if (!audioCtx) return;
+  const sr = audioCtx.sampleRate;
+  let dur, buf;
+
+  switch (type) {
+    case 'beam': { // ぶーぶー
+      dur = 0.18;
+      buf = audioCtx.createBuffer(1, Math.floor(dur * sr), sr);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) {
+        const t = i / sr;
+        const env = (t < 0.02 ? t / 0.02 : 1) * Math.max(0, 1 - t / dur);
+        const freq = 90 + Math.sin(t * 30) * 20;
+        d[i] = (Math.sign(Math.sin(2 * Math.PI * freq * t)) * 0.3 +
+                Math.sin(2 * Math.PI * freq * 2 * t) * 0.1) * env * 0.25;
+      }
+      break;
+    }
+    case 'correct': { // ascending chime
+      dur = 0.4;
+      buf = audioCtx.createBuffer(1, Math.floor(dur * sr), sr);
+      const d = buf.getChannelData(0);
+      const notes = [523.25, 659.25, 783.99]; // C5 E5 G5
+      for (let n = 0; n < notes.length; n++) {
+        const ns = Math.floor(n * dur / 3 * sr);
+        const ne = Math.floor((n + 1) * dur / 3 * sr);
+        for (let i = ns; i < ne && i < d.length; i++) {
+          const t = (i - ns) / sr;
+          const env = Math.min(1, t / 0.005) * Math.max(0, 1 - t / (dur / 3));
+          d[i] += Math.sin(2 * Math.PI * notes[n] * t) * env * 0.2;
+        }
+      }
+      break;
+    }
+    case 'wrong': { // descending buzz
+      dur = 0.3;
+      buf = audioCtx.createBuffer(1, Math.floor(dur * sr), sr);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) {
+        const t = i / sr;
+        const env = Math.min(1, t / 0.005) * Math.max(0, 1 - t / dur);
+        const freq = 300 - t * 600;
+        d[i] = Math.sign(Math.sin(2 * Math.PI * Math.max(50, freq) * t)) * env * 0.12;
+      }
+      break;
+    }
+    case 'habu': { // hiss noise
+      dur = 0.25;
+      buf = audioCtx.createBuffer(1, Math.floor(dur * sr), sr);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) {
+        const t = i / sr;
+        const env = Math.min(1, t / 0.003) * Math.max(0, 1 - t / dur);
+        d[i] = (Math.random() * 2 - 1) * env * 0.15;
+      }
+      break;
+    }
+    case 'stageclear': { // fanfare
+      dur = 0.6;
+      buf = audioCtx.createBuffer(1, Math.floor(dur * sr), sr);
+      const d = buf.getChannelData(0);
+      const notes = [392, 493.88, 523.25, 659.25]; // G4 B4 C5 E5
+      for (let n = 0; n < notes.length; n++) {
+        const ns = Math.floor(n * dur / 4 * sr);
+        const ne = Math.floor((n + 1.5) * dur / 4 * sr);
+        for (let i = ns; i < ne && i < d.length; i++) {
+          const t = (i - ns) / sr;
+          const env = Math.min(1, t / 0.005) * Math.max(0, 1 - t / (dur / 3));
+          d[i] += Math.sin(2 * Math.PI * notes[n] * t) * env * 0.18;
+        }
+      }
+      break;
+    }
+  }
+
+  if (!buf) return;
+  const src = audioCtx.createBufferSource();
+  src.buffer = buf;
+  const gain = audioCtx.createGain();
+  gain.gain.value = 0.8;
+  src.connect(gain);
+  gain.connect(audioCtx.destination);
+  src.start();
+}
+
+// ===== QUIZ DATA (15 questions, no repeats) =====
+const quizzes = [
+  {
+    q: '売上から売上原価を引いた利益は？',
+    explain: '売上総利益（粗利）は、売上高から売上原価を差し引いた利益。会社の基本的な収益力を示す。',
+    a: [
+      { label: '経常利益', fruit: 'mango', correct: false },
+      { label: '当期純利益', fruit: 'banana', correct: false },
+      { label: '売上総利益', fruit: 'pineapple', correct: true }
+    ]
+  },
+  {
+    q: '会社の財産と負債の一覧表は？',
+    explain: '貸借対照表（B/S）は、ある時点の資産・負債・純資産を一覧にした財務諸表。',
+    a: [
+      { label: '損益計算書', fruit: 'goya', correct: false },
+      { label: '貸借対照表', fruit: 'shikuwasa', correct: true },
+      { label: 'CF計算書', fruit: 'dragonfruit', correct: false }
+    ]
+  },
+  {
+    q: '仕訳の左側を何という？',
+    explain: '借方（かりかた）は仕訳の左側。資産の増加や費用の発生を記録する。',
+    a: [
+      { label: '貸方', fruit: 'mango', correct: false },
+      { label: '借方', fruit: 'starfruit', correct: true },
+      { label: '残方', fruit: 'tankan', correct: false }
+    ]
+  },
+  {
+    q: '売掛金はどの区分？',
+    explain: '売掛金は1年以内に回収予定の債権なので「流動資産」に分類される。',
+    a: [
+      { label: '流動資産', fruit: 'pineapple', correct: true },
+      { label: '固定負債', fruit: 'banana', correct: false },
+      { label: '純資産', fruit: 'goya', correct: false }
+    ]
+  },
+  {
+    q: '固定資産の価値を毎年減らす処理は？',
+    explain: '減価償却は、固定資産の取得原価を耐用年数にわたって費用配分する手続き。',
+    a: [
+      { label: '引当金', fruit: 'shikuwasa', correct: false },
+      { label: '減価償却', fruit: 'tankan', correct: true },
+      { label: '貸倒処理', fruit: 'dragonfruit', correct: false }
+    ]
+  },
+  {
+    q: '仕入先への未払い代金は？',
+    explain: '買掛金は、商品やサービスを仕入れたが、まだ代金を支払っていない債務。',
+    a: [
+      { label: '売掛金', fruit: 'starfruit', correct: false },
+      { label: '未収金', fruit: 'mango', correct: false },
+      { label: '買掛金', fruit: 'goya', correct: true }
+    ]
+  },
+  {
+    q: 'PLの正式名称は？',
+    explain: '損益計算書（P/L）は、一定期間の収益と費用から利益を計算する財務諸表。',
+    a: [
+      { label: '損益計算書', fruit: 'dragonfruit', correct: true },
+      { label: '貸借対照表', fruit: 'banana', correct: false },
+      { label: '製造原価報告書', fruit: 'pineapple', correct: false }
+    ]
+  },
+  {
+    q: '売上から全費用を引いた最終利益は？',
+    explain: '当期純利益は、すべての収益から費用・税金を差し引いた最終的な利益。株主への配当原資となる。',
+    a: [
+      { label: '営業利益', fruit: 'tankan', correct: false },
+      { label: '当期純利益', fruit: 'shikuwasa', correct: true },
+      { label: '経常利益', fruit: 'starfruit', correct: false }
+    ]
+  },
+  {
+    q: '現金の出入りを表す計算書は？',
+    explain: 'キャッシュ・フロー計算書（C/F）は、営業・投資・財務の3区分で現金の流れを示す。',
+    a: [
+      { label: '株主資本等変動計算書', fruit: 'goya', correct: false },
+      { label: '損益計算書', fruit: 'mango', correct: false },
+      { label: 'CF計算書', fruit: 'pineapple', correct: true }
+    ]
+  },
+  {
+    q: '営業利益＋営業外収益−営業外費用は？',
+    explain: '経常利益は、本業の利益に受取利息や支払利息などの営業外損益を加減した利益。',
+    a: [
+      { label: '経常利益', fruit: 'banana', correct: true },
+      { label: '売上総利益', fruit: 'dragonfruit', correct: false },
+      { label: '税引前利益', fruit: 'tankan', correct: false }
+    ]
+  },
+  {
+    q: '仕訳の右側を何という？',
+    explain: '貸方（かしかた）は仕訳の右側。負債や収益の増加を記録する。',
+    a: [
+      { label: '借方', fruit: 'starfruit', correct: false },
+      { label: '貸方', fruit: 'shikuwasa', correct: true },
+      { label: '勘方', fruit: 'mango', correct: false }
+    ]
+  },
+  {
+    q: '資本金はB/S上どの区分？',
+    explain: '資本金は株主が出資したお金で、貸借対照表の「純資産の部」に計上される。',
+    a: [
+      { label: '流動負債', fruit: 'goya', correct: false },
+      { label: '固定資産', fruit: 'dragonfruit', correct: false },
+      { label: '純資産', fruit: 'pineapple', correct: true }
+    ]
+  },
+  {
+    q: '売上総利益から販管費を引くと？',
+    explain: '営業利益は、売上総利益から販売費及び一般管理費（販管費）を差し引いた本業の利益。',
+    a: [
+      { label: '営業利益', fruit: 'banana', correct: true },
+      { label: '経常利益', fruit: 'tankan', correct: false },
+      { label: '特別利益', fruit: 'starfruit', correct: false }
+    ]
+  },
+  {
+    q: '1年超の返済期限の借入金は？',
+    explain: '長期借入金は、返済期限が1年を超える借入金。固定負債に分類される。',
+    a: [
+      { label: '短期借入金', fruit: 'shikuwasa', correct: false },
+      { label: '長期借入金', fruit: 'mango', correct: true },
+      { label: '社債', fruit: 'goya', correct: false }
+    ]
+  },
+  {
+    q: '家賃を前払いした場合の勘定科目は？',
+    explain: '前払費用は、まだサービスを受けていないが先に支払った費用。流動資産に計上。',
+    a: [
+      { label: '前払費用', fruit: 'pineapple', correct: true },
+      { label: '未払金', fruit: 'dragonfruit', correct: false },
+      { label: '前受金', fruit: 'banana', correct: false }
+    ]
+  }
+];
+
+// ===== GAME STATE =====
+const STATE = { TITLE: 0, PLAYING: 1, CORRECT: 2, WRONG: 3, GAMEOVER: 4, STAGE_TRANS: 5, CLEAR: 6 };
+let state = STATE.TITLE;
+let score = 0, lives = 3, combo = 0, maxCombo = 0, quizIndex = 0;
+let stateTimer = 0;
+let shuffledQuizzes = [];
+let currentQuiz = null;
+
+// Stage: 1=初級(Q1-5), 2=中級(Q6-10), 3=上級(Q11-15)
+function getStage() {
+  if (quizIndex < 5) return 1;
+  if (quizIndex < 10) return 2;
+  return 3;
+}
+const STAGE_NAMES = ['', '初級 🌅', '中級 🌊', '上級 🌙'];
+let prevStage = 0;
+let stageTransTimer = 0;
+
+// Player
+const player = { x: W / 2, y: H - 100, speed: 5, width: 48 };
+let keys = { left: false, right: false };
+let canFire = true;
+
+// Beams, Fruits, Habus, Particles
+let beams = [], fruits = [], habus = [], particles = [];
+
+// Background elements
+const stars = Array.from({ length: 80 }, () => ({
+  x: Math.random() * W, y: Math.random() * H * 0.7,
+  r: Math.random() * 1.5 + 0.5, tw: Math.random() * Math.PI * 2
+}));
+const clouds = Array.from({ length: 5 }, (_, i) => ({
+  x: Math.random() * W, y: 80 + Math.random() * 150,
+  w: 60 + Math.random() * 80, speed: 0.2 + Math.random() * 0.3
+}));
+const fish = Array.from({ length: 6 }, () => ({
+  x: Math.random() * W, y: 200 + Math.random() * 400,
+  speed: 0.4 + Math.random() * 0.8, size: 8 + Math.random() * 12,
+  dir: Math.random() > 0.5 ? 1 : -1,
+  color: ['#FF6B6B','#4FC3F7','#FFD54F','#81C784','#E1BEE7','#FFAB91'][Math.floor(Math.random()*6)]
+}));
+const bubbles = Array.from({ length: 15 }, () => ({
+  x: Math.random() * W, y: Math.random() * H,
+  r: 2 + Math.random() * 4, speed: 0.3 + Math.random() * 0.5
+}));
+
+// Shuffle
+function shuffle(arr) {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+// ===== BACKGROUNDS =====
+
+function drawMorningBG() {
+  const t = Date.now() / 1000;
+  // Sunrise gradient
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#1B3A5C');
+  g.addColorStop(0.25, '#F4845F');
+  g.addColorStop(0.45, '#F7DC6F');
+  g.addColorStop(0.6, '#85C1E9');
+  g.addColorStop(0.8, '#2ECC71');
+  g.addColorStop(1, '#1D8348');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // Sun
+  const sunY = 200 + Math.sin(t * 0.3) * 10;
+  ctx.fillStyle = 'rgba(255, 220, 100, 0.3)';
+  ctx.beginPath(); ctx.arc(W / 2, sunY, 80, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(255, 235, 150, 0.5)';
+  ctx.beginPath(); ctx.arc(W / 2, sunY, 50, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#FFEB99';
+  ctx.beginPath(); ctx.arc(W / 2, sunY, 35, 0, Math.PI * 2); ctx.fill();
+
+  // Clouds
+  clouds.forEach(c => {
+    c.x += c.speed;
+    if (c.x > W + 100) c.x = -100;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.6)';
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y, c.w / 2, 18, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(c.x - c.w * 0.2, c.y - 8, c.w * 0.25, 14, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(c.x + c.w * 0.2, c.y - 5, c.w * 0.22, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  // Palm trees
+  drawPalmTree(30, H - 50, 0.8, '#1D5C2A');
+  drawPalmTree(W - 40, H - 40, 0.65, '#1D5C2A');
+  drawPalmTree(80, H - 30, 0.5, '#2E7D32');
+
+  // Ground (green grass)
+  ctx.fillStyle = '#2E7D32';
+  ctx.fillRect(0, H - 30, W, 30);
+  ctx.fillStyle = '#1D5C2A';
+  for (let x = 0; x < W; x += 20) {
+    ctx.beginPath();
+    ctx.moveTo(x, H - 30);
+    ctx.lineTo(x + 10, H - 38 + Math.sin(t + x) * 3);
+    ctx.lineTo(x + 20, H - 30);
+    ctx.fill();
+  }
+}
+
+function drawOceanBG() {
+  const t = Date.now() / 1000;
+  // Underwater gradient
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0277BD');
+  g.addColorStop(0.15, '#0288D1');
+  g.addColorStop(0.4, '#01579B');
+  g.addColorStop(0.7, '#002F6C');
+  g.addColorStop(1, '#001A3A');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // Light rays from surface
+  ctx.save();
+  for (let i = 0; i < 5; i++) {
+    const rx = 60 + i * 95;
+    const alpha = 0.04 + Math.sin(t * 0.8 + i) * 0.02;
+    ctx.fillStyle = `rgba(255, 255, 200, ${alpha})`;
+    ctx.beginPath();
+    ctx.moveTo(rx - 15, 0);
+    ctx.lineTo(rx + 15, 0);
+    ctx.lineTo(rx + 60, H);
+    ctx.lineTo(rx - 60, H);
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Bubbles
+  bubbles.forEach(b => {
+    b.y -= b.speed;
+    b.x += Math.sin(t * 2 + b.y * 0.05) * 0.3;
+    if (b.y < -10) { b.y = H + 10; b.x = Math.random() * W; }
+    ctx.strokeStyle = 'rgba(150, 220, 255, 0.4)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(200, 240, 255, 0.15)';
+    ctx.fill();
+  });
+
+  // Fish
+  fish.forEach(f => {
+    f.x += f.speed * f.dir;
+    if (f.x > W + 30) { f.x = -30; f.dir = 1; }
+    if (f.x < -30) { f.x = W + 30; f.dir = -1; }
+    ctx.save();
+    ctx.translate(f.x, f.y + Math.sin(t * 1.5 + f.x * 0.02) * 8);
+    ctx.scale(f.dir, 1);
+    ctx.fillStyle = f.color;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, f.size, f.size * 0.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Tail
+    ctx.beginPath();
+    ctx.moveTo(-f.size, 0);
+    ctx.lineTo(-f.size - 6, -5);
+    ctx.lineTo(-f.size - 6, 5);
+    ctx.fill();
+    // Eye
+    ctx.fillStyle = '#FFF';
+    ctx.beginPath(); ctx.arc(f.size * 0.4, -1, 2, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#000';
+    ctx.beginPath(); ctx.arc(f.size * 0.45, -1, 1, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  });
+
+  // Coral reef at bottom
+  const coralColors = ['#FF6B6B', '#E91E84', '#FF9800', '#9C27B0', '#4CAF50'];
+  for (let i = 0; i < 12; i++) {
+    const cx = i * 45 + 10;
+    const ch = 20 + Math.sin(i * 1.5) * 15;
+    ctx.fillStyle = coralColors[i % coralColors.length];
+    ctx.beginPath();
+    ctx.ellipse(cx, H - 15, 12, ch, 0, Math.PI, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Sandy bottom
+  ctx.fillStyle = '#D4A76A';
+  ctx.fillRect(0, H - 20, W, 20);
+  ctx.fillStyle = '#C49B63';
+  for (let x = 0; x < W; x += 30) {
+    ctx.beginPath();
+    ctx.arc(x + 15, H - 20, 8, Math.PI, 0);
+    ctx.fill();
+  }
+}
+
+function drawNightBG() {
+  const t = Date.now() / 1000;
+  // Night sky gradient
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#050A20');
+  g.addColorStop(0.4, '#0F1B3E');
+  g.addColorStop(0.65, '#1A2850');
+  g.addColorStop(0.85, '#0A3040');
+  g.addColorStop(1, '#051520');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // Moon
+  ctx.fillStyle = 'rgba(255, 250, 220, 0.15)';
+  ctx.beginPath(); ctx.arc(380, 100, 60, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(255, 250, 230, 0.3)';
+  ctx.beginPath(); ctx.arc(380, 100, 35, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#FFFAE6';
+  ctx.beginPath(); ctx.arc(380, 100, 25, 0, Math.PI * 2); ctx.fill();
+  // Moon crescent shadow
+  ctx.fillStyle = '#0F1B3E';
+  ctx.beginPath(); ctx.arc(390, 95, 20, 0, Math.PI * 2); ctx.fill();
+
+  // Stars (extra bright)
+  stars.forEach(s => {
+    const a = 0.5 + 0.5 * Math.sin(t * 2 + s.tw);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = '#FFF';
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+    // Cross sparkle on bright stars
+    if (s.r > 1.2) {
+      ctx.strokeStyle = `rgba(255,255,255,${a * 0.5})`;
+      ctx.lineWidth = 0.5;
+      ctx.beginPath();
+      ctx.moveTo(s.x - 4, s.y); ctx.lineTo(s.x + 4, s.y);
+      ctx.moveTo(s.x, s.y - 4); ctx.lineTo(s.x, s.y + 4);
+      ctx.stroke();
+    }
+  });
+  ctx.globalAlpha = 1;
+
+  // Shooting star (occasional)
+  const shootPhase = (t * 0.15) % 1;
+  if (shootPhase < 0.08) {
+    const sx = 50 + shootPhase * 3000;
+    const sy = 30 + shootPhase * 1500;
+    ctx.strokeStyle = `rgba(255,255,255,${1 - shootPhase / 0.08})`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(sx - 40, sy - 15);
+    ctx.stroke();
+  }
+
+  // Ocean waves
+  ctx.fillStyle = 'rgba(10, 48, 64, 0.6)';
+  for (let i = 0; i < 3; i++) {
+    ctx.beginPath();
+    ctx.moveTo(0, H - 40 + i * 14);
+    for (let x = 0; x <= W; x += 15) {
+      ctx.lineTo(x, H - 40 + i * 14 + Math.sin(t * 1.5 + x / 35 + i) * 5);
+    }
+    ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.fill();
+  }
+
+  // Palm silhouettes
+  drawPalmTree(25, H - 55, 0.75, 'rgba(5, 15, 32, 0.8)');
+  drawPalmTree(W - 35, H - 45, 0.6, 'rgba(5, 15, 32, 0.8)');
+}
+
+function drawPalmTree(x, y, scale, color) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+  ctx.fillStyle = color || 'rgba(11, 26, 46, 0.6)';
+  ctx.fillRect(-4, -80, 8, 80);
+  for (let i = 0; i < 5; i++) {
+    ctx.save();
+    ctx.rotate((i / 5) * Math.PI * 2 - Math.PI / 2);
+    ctx.beginPath();
+    ctx.ellipse(25, 0, 30, 6, 0.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawBackground() {
+  const stage = getStage();
+  if (state === STATE.TITLE || state === STATE.GAMEOVER || state === STATE.CLEAR) {
+    drawNightBG();
+    return;
+  }
+  switch (stage) {
+    case 1: drawMorningBG(); break;
+    case 2: drawOceanBG(); break;
+    case 3: drawNightBG(); break;
+  }
+}
+
+// ===== CHARACTER DRAWING =====
+
+function drawShimaboo(x, y, shooting) {
+  ctx.save();
+  ctx.translate(x, y);
+
+  // Shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.2)';
+  ctx.beginPath(); ctx.ellipse(0, 32, 24, 6, 0, 0, Math.PI * 2); ctx.fill();
+
+  // Legs
+  ctx.fillStyle = '#E8889A';
+  const la = Math.sin(Date.now() / 150) * 2;
+  ctx.beginPath(); ctx.ellipse(-10, 24 + la, 6, 8, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(10, 24 - la, 6, 8, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#C46B7D';
+  ctx.beginPath(); ctx.ellipse(-10, 30 + la, 5, 3, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(10, 30 - la, 5, 3, 0, 0, Math.PI * 2); ctx.fill();
+
+  // Body
+  ctx.fillStyle = '#FFB0C0';
+  ctx.beginPath(); ctx.ellipse(0, 2, 24, 22, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#FFC8D4';
+  ctx.beginPath(); ctx.ellipse(-6, -4, 12, 12, -0.2, 0, Math.PI * 2); ctx.fill();
+
+  // Tail
+  ctx.strokeStyle = '#E8889A'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.arc(-28, 2, 6, 0, Math.PI * 1.5); ctx.stroke();
+
+  // Head
+  ctx.fillStyle = '#FFB0C0';
+  ctx.beginPath(); ctx.arc(0, -22, 18, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#FFC8D4';
+  ctx.beginPath(); ctx.arc(-4, -26, 10, 0, Math.PI * 2); ctx.fill();
+
+  // Ears (三角の豚耳 🐷 先端は丸め)
+  ctx.fillStyle = '#FF97AB';
+  // 左耳（三角形・先端丸め・やや外向き）
+  ctx.beginPath();
+  ctx.moveTo(-8, -33);
+  ctx.quadraticCurveTo(-18, -50, -22, -44);
+  ctx.quadraticCurveTo(-22, -38, -14, -32);
+  ctx.closePath(); ctx.fill();
+  // 右耳
+  ctx.beginPath();
+  ctx.moveTo(8, -33);
+  ctx.quadraticCurveTo(18, -50, 22, -44);
+  ctx.quadraticCurveTo(22, -38, 14, -32);
+  ctx.closePath(); ctx.fill();
+  // 耳の内側（濃いピンク）
+  ctx.fillStyle = '#FFB0C0';
+  ctx.beginPath();
+  ctx.moveTo(-9, -34);
+  ctx.quadraticCurveTo(-17, -47, -20, -43);
+  ctx.quadraticCurveTo(-20, -38, -14, -34);
+  ctx.closePath(); ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(9, -34);
+  ctx.quadraticCurveTo(17, -47, 20, -43);
+  ctx.quadraticCurveTo(20, -38, 14, -34);
+  ctx.closePath(); ctx.fill();
+
+  // Snout
+  ctx.fillStyle = '#FF97AB';
+  ctx.beginPath(); ctx.ellipse(0, -16, 12, 8, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#E07088';
+  ctx.beginPath(); ctx.ellipse(-4, -16, 3, 3.5, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(4, -16, 3, 3.5, 0, 0, Math.PI * 2); ctx.fill();
+
+  // Eyes
+  ctx.fillStyle = '#FFF';
+  ctx.beginPath(); ctx.arc(-7, -26, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(7, -26, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#1A1A2E';
+  ctx.beginPath(); ctx.arc(-6, -26, 2.5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(8, -26, 2.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#FFF';
+  ctx.beginPath(); ctx.arc(-5, -27.5, 1, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(9, -27.5, 1, 0, Math.PI * 2); ctx.fill();
+
+  // Mouth
+  ctx.strokeStyle = '#E07088'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(0, -18, 6, 0.2, Math.PI - 0.2); ctx.stroke();
+
+  // Shoot glow
+  if (shooting) {
+    ctx.fillStyle = 'rgba(255, 150, 170, 0.6)';
+    ctx.beginPath(); ctx.arc(0, -16, 14 + Math.sin(Date.now() / 50) * 3, 0, Math.PI * 2); ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+function drawFruit(type, x, y, label, highlight) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.translate(0, Math.sin(Date.now() / 300 + x) * 3);
+  const r = 22;
+
+  if (highlight) { ctx.shadowColor = '#F5C842'; ctx.shadowBlur = 20; }
+
+  switch (type) {
+    case 'mango':
+      ctx.fillStyle = '#FF9A3C';
+      ctx.beginPath(); ctx.ellipse(0, 0, r, r * 0.8, 0.3, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#FFB84D';
+      ctx.beginPath(); ctx.ellipse(-5, -4, r * 0.5, r * 0.4, 0.3, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#2DB84B'; ctx.fillRect(-3, -r + 2, 6, 8);
+      break;
+    case 'banana':
+      ctx.fillStyle = '#F5E050';
+      ctx.beginPath(); ctx.ellipse(0, 0, r * 0.5, r, 0.2, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#E8D340';
+      ctx.beginPath(); ctx.ellipse(-3, 2, r * 0.3, r * 0.7, 0.2, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#8B6914';
+      ctx.beginPath(); ctx.arc(0, -r + 4, 3, 0, Math.PI * 2); ctx.fill();
+      break;
+    case 'pineapple':
+      ctx.fillStyle = '#E8B830';
+      ctx.beginPath(); ctx.ellipse(0, 4, r * 0.75, r, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#C49520'; ctx.lineWidth = 1;
+      for (let i = -2; i <= 2; i++) {
+        ctx.beginPath(); ctx.moveTo(i * 7, -r + 8); ctx.lineTo(i * 7, r); ctx.stroke();
+      }
+      ctx.fillStyle = '#2DB84B';
+      for (let i = -2; i <= 2; i++) {
+        ctx.beginPath();
+        ctx.moveTo(i * 5 - 3, -r + 4); ctx.lineTo(i * 5, -r - 10); ctx.lineTo(i * 5 + 3, -r + 4);
+        ctx.fill();
+      }
+      break;
+    case 'shikuwasa':
+      ctx.fillStyle = '#7BC043';
+      ctx.beginPath(); ctx.arc(0, 0, r * 0.7, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#9ADB5A';
+      ctx.beginPath(); ctx.arc(-3, -3, r * 0.4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#2E7D0F'; ctx.fillRect(-2, -r * 0.7 - 4, 4, 6);
+      break;
+    case 'goya':
+      ctx.fillStyle = '#4CAF50';
+      ctx.beginPath(); ctx.ellipse(0, 0, r * 0.6, r, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#388E3C';
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * Math.PI * 2;
+        ctx.beginPath(); ctx.arc(Math.cos(a) * r * 0.45, Math.sin(a) * r * 0.8, 5, 0, Math.PI * 2); ctx.fill();
+      }
+      break;
+    case 'tankan':
+      ctx.fillStyle = '#FF8C00';
+      ctx.beginPath(); ctx.arc(0, 0, r * 0.8, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#FFA033';
+      ctx.beginPath(); ctx.arc(-4, -4, r * 0.4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#2E7D0F';
+      ctx.beginPath(); ctx.ellipse(0, -r * 0.7, 8, 4, 0, 0, Math.PI * 2); ctx.fill();
+      break;
+    case 'dragonfruit':
+      ctx.fillStyle = '#E91E84';
+      ctx.beginPath(); ctx.ellipse(0, 0, r * 0.8, r, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#FF4DA6';
+      ctx.beginPath(); ctx.ellipse(-3, -3, r * 0.4, r * 0.5, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#C4167A';
+      for (let i = 0; i < 4; i++) {
+        ctx.beginPath();
+        ctx.moveTo(r * 0.6 * Math.cos(i), -r + i * 8);
+        ctx.lineTo(r * 0.6 * Math.cos(i) + 8, -r + i * 8 - 6);
+        ctx.lineTo(r * 0.6 * Math.cos(i) - 8, -r + i * 8 - 6);
+        ctx.fill();
+      }
+      break;
+    case 'starfruit':
+      ctx.fillStyle = '#E8D330';
+      ctx.beginPath();
+      for (let i = 0; i < 5; i++) {
+        const a1 = (i / 5) * Math.PI * 2 - Math.PI / 2;
+        const a2 = ((i + 0.5) / 5) * Math.PI * 2 - Math.PI / 2;
+        ctx.lineTo(Math.cos(a1) * r * 0.8, Math.sin(a1) * r * 0.8);
+        ctx.lineTo(Math.cos(a2) * r * 0.35, Math.sin(a2) * r * 0.35);
+      }
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#D4C020';
+      ctx.beginPath(); ctx.arc(0, 0, r * 0.25, 0, Math.PI * 2); ctx.fill();
+      break;
+  }
+
+  ctx.shadowBlur = 0;
+
+  // Label
+  ctx.font = 'bold 13px GameUI, sans-serif';
+  const tw = ctx.measureText(label).width;
+  const pad = 8;
+  ctx.fillStyle = 'rgba(11, 26, 46, 0.85)';
+  ctx.beginPath(); ctx.roundRect(-tw / 2 - pad, r + 8, tw + pad * 2, 22, 4); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.3)'; ctx.lineWidth = 1; ctx.stroke();
+  ctx.fillStyle = '#FFF8F0';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  ctx.fillText(label, 0, r + 12);
+
+  ctx.restore();
+}
+
+function drawBeam(x, y1, y2) {
+  const trailLen = 5;
+  for (let i = 0; i < trailLen; i++) {
+    const t = i / trailLen;
+    const py = y1 + (y2 - y1) * t * 0.5 + i * 12;
+    const alpha = 1 - t * 0.7;
+    const size = 8 - i;
+
+    ctx.fillStyle = `rgba(255, 150, 180, ${alpha * 0.3})`;
+    ctx.beginPath(); ctx.arc(x, py, size + 6, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = `rgba(255, 151, 171, ${alpha})`;
+    ctx.beginPath(); ctx.ellipse(x, py, size * 1.3, size, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = `rgba(224, 112, 136, ${alpha})`;
+    ctx.beginPath(); ctx.ellipse(x - size * 0.4, py, size * 0.3, size * 0.4, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(x + size * 0.4, py, size * 0.3, size * 0.4, 0, 0, Math.PI * 2); ctx.fill();
+  }
+
+  ctx.fillStyle = '#FF97AB';
+  ctx.beginPath(); ctx.ellipse(x, y1, 12, 9, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#E07088';
+  ctx.beginPath(); ctx.ellipse(x - 4, y1, 3, 4, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(x + 4, y1, 3, 4, 0, 0, Math.PI * 2); ctx.fill();
+
+  ctx.fillStyle = 'rgba(255, 220, 230, 0.8)';
+  ctx.beginPath();
+  ctx.arc(x + Math.sin(Date.now() / 80) * 3, y1 - 8, 2, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+// ===== HABU (Snake obstacle) =====
+
+function drawHabu(hb) {
+  ctx.save();
+  ctx.translate(hb.x, hb.y);
+  const t = Date.now() / 300;
+  const wave = Math.sin(t + hb.x) * 0.3;
+
+  // Body segments (wavy snake)
+  ctx.strokeStyle = '#5D8C3E';
+  ctx.lineWidth = 7;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(0, -20);
+  for (let i = 1; i <= 6; i++) {
+    const sx = Math.sin(t * 2 + i * 0.8) * 10;
+    ctx.lineTo(sx, -20 + i * 8);
+  }
+  ctx.stroke();
+
+  // Pattern diamonds
+  ctx.strokeStyle = '#3E6B28';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(0, -20);
+  for (let i = 1; i <= 6; i++) {
+    const sx = Math.sin(t * 2 + i * 0.8) * 10;
+    ctx.lineTo(sx, -20 + i * 8);
+  }
+  ctx.stroke();
+
+  // Dark diamond pattern
+  ctx.fillStyle = '#2E5A1A';
+  for (let i = 0; i < 4; i++) {
+    const dy = -10 + i * 12;
+    const dx = Math.sin(t * 2 + (i + 1) * 0.8) * 10;
+    ctx.beginPath();
+    ctx.moveTo(dx, dy - 4); ctx.lineTo(dx + 4, dy);
+    ctx.lineTo(dx, dy + 4); ctx.lineTo(dx - 4, dy);
+    ctx.closePath(); ctx.fill();
+  }
+
+  // Head (triangular)
+  ctx.fillStyle = '#5D8C3E';
+  ctx.beginPath();
+  ctx.moveTo(-8, -25); ctx.lineTo(0, -32); ctx.lineTo(8, -25);
+  ctx.quadraticCurveTo(8, -18, 0, -18);
+  ctx.quadraticCurveTo(-8, -18, -8, -25);
+  ctx.fill();
+
+  // Eyes (menacing red)
+  ctx.fillStyle = '#FF3333';
+  ctx.beginPath(); ctx.arc(-3, -25, 2.5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(3, -25, 2.5, 0, Math.PI * 2); ctx.fill();
+  // Pupils (slit)
+  ctx.fillStyle = '#000';
+  ctx.fillRect(-3.5, -27, 1, 4);
+  ctx.fillRect(2.5, -27, 1, 4);
+
+  // Tongue (forked)
+  const tongueOut = Math.sin(t * 5) > 0;
+  if (tongueOut) {
+    ctx.strokeStyle = '#FF3333'; ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(0, -32); ctx.lineTo(0, -38);
+    ctx.moveTo(0, -38); ctx.lineTo(-3, -42);
+    ctx.moveTo(0, -38); ctx.lineTo(3, -42);
+    ctx.stroke();
+  }
+
+  // Warning label
+  ctx.fillStyle = 'rgba(255, 50, 50, 0.7)';
+  ctx.font = 'bold 10px GameUI, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('ハブ!', 0, 35);
+
+  ctx.restore();
+}
+
+function drawJellyfish(jf) {
+  ctx.save();
+  ctx.translate(jf.x, jf.y);
+  const t = Date.now() / 500;
+
+  // Tentacles
+  for (let i = -2; i <= 2; i++) {
+    ctx.strokeStyle = `rgba(130, 180, 255, ${0.3 + Math.abs(i) * 0.05})`;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(i * 6, 12);
+    for (let j = 1; j <= 5; j++) {
+      ctx.lineTo(i * 6 + Math.sin(t * 2 + j * 0.7 + i) * 6, 12 + j * 9);
+    }
+    ctx.stroke();
+  }
+
+  // Bell (dome)
+  const pulse = 1 + Math.sin(t * 3) * 0.08;
+  ctx.fillStyle = 'rgba(100, 170, 255, 0.35)';
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 20 * pulse, 15 * pulse, 0, Math.PI, 0);
+  ctx.quadraticCurveTo(20 * pulse, 8, 0, 10);
+  ctx.quadraticCurveTo(-20 * pulse, 8, -20 * pulse, 0);
+  ctx.fill();
+
+  // Inner glow
+  ctx.fillStyle = 'rgba(150, 210, 255, 0.25)';
+  ctx.beginPath();
+  ctx.ellipse(0, -2, 12 * pulse, 9 * pulse, 0, Math.PI, 0);
+  ctx.fill();
+
+  // Frilly edge
+  ctx.fillStyle = 'rgba(130, 190, 255, 0.4)';
+  for (let i = -3; i <= 3; i++) {
+    ctx.beginPath();
+    ctx.arc(i * 5, 10, 3, 0, Math.PI);
+    ctx.fill();
+  }
+
+  // Warning
+  ctx.fillStyle = 'rgba(100, 170, 255, 0.8)';
+  ctx.font = 'bold 9px GameUI, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('クラゲ!', 0, 68);
+
+  ctx.restore();
+}
+
+function spawnHabu() {
+  const stage = getStage();
+  if (stage < 2) return;
+
+  // Stage 2 (中級/海): jellyfish only
+  if (stage === 2) {
+    const jfCount = 1 + (quizIndex >= 8 ? 1 : 0);
+    for (let i = 0; i < jfCount; i++) {
+      habus.push({
+        x: 40 + Math.random() * (W - 80),
+        y: -40 - Math.random() * 60,
+        speed: 0.7 + Math.random() * 0.4,
+        alive: true,
+        isJellyfish: true
+      });
+    }
+  }
+
+  // Stage 3 (上級/夜): habu + jellyfish
+  if (stage === 3) {
+    // Habu x2
+    for (let i = 0; i < 2; i++) {
+      habus.push({
+        x: 40 + Math.random() * (W - 80),
+        y: -40 - Math.random() * 60,
+        speed: 1.2 + Math.random() * 0.5,
+        alive: true,
+        isJellyfish: false
+      });
+    }
+    // Jellyfish x1
+    habus.push({
+      x: 40 + Math.random() * (W - 80),
+      y: -50 - Math.random() * 40,
+      speed: 0.8 + Math.random() * 0.3,
+      alive: true,
+      isJellyfish: true
+    });
+  }
+}
+
+// ===== PARTICLES =====
+
+function spawnParticles(x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    particles.push({
+      x, y,
+      vx: (Math.random() - 0.5) * 8,
+      vy: (Math.random() - 0.5) * 8 - 2,
+      r: Math.random() * 4 + 2, color, life: 1
+    });
+  }
+}
+
+function drawParticles() {
+  particles.forEach(p => {
+    ctx.globalAlpha = p.life;
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+}
+
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy;
+    p.vy += 0.15; p.life -= 0.02;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+// ===== UI DRAWING =====
+
+function drawHUD() {
+  const stage = getStage();
+  ctx.font = 'bold 18px GameUI, sans-serif';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+  ctx.fillStyle = '#F5C842';
+  ctx.fillText('SCORE: ' + score, 16, 16);
+
+  if (combo > 1) {
+    ctx.fillStyle = '#FF6B6B';
+    ctx.font = 'bold 14px GameUI, sans-serif';
+    ctx.fillText(combo + ' COMBO!', 16, 40);
+  }
+
+  // Lives
+  ctx.textAlign = 'right';
+  ctx.font = '20px GameUI, sans-serif';
+  let lv = '';
+  for (let i = 0; i < lives; i++) lv += '\u{1F33A}';
+  ctx.fillText(lv, W - 16, 14);
+
+  // Stage + Q number
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.font = '12px GameUI, sans-serif';
+  ctx.fillText(STAGE_NAMES[stage] + '  Q' + (quizIndex + 1) + '/' + shuffledQuizzes.length, W - 16, 40);
+}
+
+function drawQuizQuestion(q) {
+  ctx.fillStyle = 'rgba(11, 26, 46, 0.9)';
+  ctx.beginPath(); ctx.roundRect(20, 60, W - 40, 50, 8); ctx.fill();
+  ctx.strokeStyle = '#F5C842'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = '#FFF8F0';
+  ctx.font = 'bold 15px GameUI, sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(q, W / 2, 85);
+}
+
+function drawResultOverlay(correct) {
+  ctx.fillStyle = correct ? 'rgba(45, 184, 75, 0.35)' : 'rgba(255, 107, 107, 0.35)';
+  ctx.fillRect(0, 0, W, H);
+
+  // Result box
+  ctx.fillStyle = 'rgba(11, 26, 46, 0.92)';
+  ctx.beginPath(); ctx.roundRect(30, H / 2 - 100, W - 60, 200, 12); ctx.fill();
+  ctx.strokeStyle = correct ? '#2DB84B' : '#FF6B6B';
+  ctx.lineWidth = 2; ctx.stroke();
+
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+
+  if (correct) {
+    ctx.font = 'bold 32px GameUI, sans-serif';
+    ctx.fillStyle = '#2DB84B';
+    ctx.fillText('\u{1F389} 正解！', W / 2, H / 2 - 65);
+    ctx.font = 'bold 20px GameUI, sans-serif';
+    ctx.fillStyle = '#F5C842';
+    ctx.fillText('+' + (100 * combo) + ' pts', W / 2, H / 2 - 35);
+  } else {
+    ctx.font = 'bold 32px GameUI, sans-serif';
+    ctx.fillStyle = '#FF6B6B';
+    ctx.fillText('\u{1F4A6} 不正解…', W / 2, H / 2 - 65);
+    if (currentQuiz) {
+      const ans = currentQuiz.a.find(a => a.correct);
+      ctx.font = 'bold 16px GameUI, sans-serif';
+      ctx.fillStyle = '#FFF8F0';
+      ctx.fillText('\u{27A1}\u{FE0F} 正解は「' + ans.label + '」', W / 2, H / 2 - 35);
+    }
+  }
+
+  // Explanation
+  if (currentQuiz && currentQuiz.explain) {
+    ctx.font = '13px GameUI, sans-serif';
+    ctx.fillStyle = 'rgba(255, 248, 240, 0.9)';
+    const exp = currentQuiz.explain;
+    // Word wrap
+    const maxW = W - 100;
+    const lines = [];
+    let line = '';
+    for (let i = 0; i < exp.length; i++) {
+      line += exp[i];
+      if (ctx.measureText(line).width > maxW) {
+        lines.push(line);
+        line = '';
+      }
+    }
+    if (line) lines.push(line);
+
+    ctx.fillStyle = 'rgba(255, 248, 240, 0.6)';
+    ctx.font = 'bold 11px GameUI, sans-serif';
+    ctx.fillText('\u{1F4D6} 解説', W / 2, H / 2 - 8);
+
+    ctx.fillStyle = 'rgba(255, 248, 240, 0.85)';
+    ctx.font = '12px GameUI, sans-serif';
+    lines.forEach((l, i) => {
+      ctx.fillText(l, W / 2, H / 2 + 10 + i * 18);
+    });
+  }
+
+  // "Press to continue" prompt (blinking)
+  const blink = Math.sin(Date.now() / 400) > 0;
+  if (blink) {
+    ctx.font = 'bold 14px GameUI, sans-serif';
+    ctx.fillStyle = 'rgba(255, 248, 240, 0.7)';
+    ctx.fillText('\u{25B6} スペース / タップで次へ', W / 2, H / 2 + 85);
+  }
+}
+
+function drawStageTransition() {
+  const progress = 1 - stageTransTimer / 120;
+  ctx.fillStyle = `rgba(0, 0, 0, ${0.7 * (1 - Math.abs(progress - 0.5) * 2)})`;
+  ctx.fillRect(0, 0, W, H);
+
+  if (progress > 0.2 && progress < 0.8) {
+    const stage = getStage();
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+
+    ctx.font = 'bold 20px GameUI, sans-serif';
+    ctx.fillStyle = 'rgba(255, 248, 240, 0.7)';
+    ctx.fillText('STAGE ' + stage, W / 2, H / 2 - 30);
+
+    ctx.font = 'bold 36px GameUI, sans-serif';
+    ctx.fillStyle = '#F5C842';
+    ctx.fillText(STAGE_NAMES[stage], W / 2, H / 2 + 10);
+
+    if (stage === 2) {
+      ctx.font = '16px GameUI, sans-serif';
+      ctx.fillStyle = '#4FC3F7';
+      ctx.fillText('\u{26A0}\u{FE0F} ハブクラゲに注意！\u{1FAB9}', W / 2, H / 2 + 50);
+    } else if (stage === 3) {
+      ctx.font = '16px GameUI, sans-serif';
+      ctx.fillStyle = '#FF6B6B';
+      ctx.fillText('\u{26A0}\u{FE0F} ハブ＋ハブクラゲに注意！', W / 2, H / 2 + 50);
+    }
+  }
+}
+
+// ===== TITLE SCREEN =====
+
+function drawTitleScreen() {
+  drawBackground();
+  const t = Date.now() / 1000;
+
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+
+  // "しまぶーの"
+  ctx.font = 'bold 20px GameUI, sans-serif';
+  ctx.fillStyle = '#FFC8D4';
+  ctx.fillText('しまぶーの', W / 2, 155);
+
+  // 「会計インベーダー」
+  ctx.font = 'bold 36px GameUI, sans-serif';
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.fillText('「会計インベーダー」', W / 2 + 2, 192 + 2);
+  const tg = ctx.createLinearGradient(0, 170, 0, 215);
+  tg.addColorStop(0, '#F5C842');
+  tg.addColorStop(1, '#FF6B6B');
+  ctx.fillStyle = tg;
+  ctx.fillText('「会計インベーダー」', W / 2, 192);
+
+  // Stage preview
+  ctx.font = '13px GameUI, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.fillText('\u{1F305} 初級 → \u{1F30A} 中級 → \u{1F319} 上級', W / 2, 225);
+
+  // Shimaboo (center) with fruits on sides (no overlap)
+  drawShimaboo(W / 2, 340, false);
+  drawFruit('pineapple', 60, 310 + Math.sin(t) * 8, '', false);
+  drawFruit('mango', 420, 320 + Math.sin(t + 1) * 8, '', false);
+  drawFruit('shikuwasa', 60, 390 + Math.sin(t + 2) * 8, '', false);
+
+  // Instructions box
+  ctx.fillStyle = 'rgba(11, 26, 46, 0.85)';
+  ctx.beginPath(); ctx.roundRect(40, 440, W - 80, 200, 12); ctx.fill();
+
+  ctx.fillStyle = '#FFF8F0';
+  const inst = [
+    '\u{1F3AE} あそびかた',
+    '',
+    '← →  しまぶーを移動',
+    'スペース  豚の鼻ビーム発射！\u{1F437}',
+    '',
+    '会計クイズの正解の果物を',
+    '鼻ビームで撃ち落とそう！',
+    '',
+    '\u{26A0}\u{FE0F} 中級クラゲ\u{1FAB9} 上級ハブ\u{1F40D}も出現！'
+  ];
+  inst.forEach((line, i) => {
+    ctx.font = i === 0 ? 'bold 17px GameUI, sans-serif' : '13px GameUI, sans-serif';
+    ctx.fillText(line, W / 2, 465 + i * 21);
+  });
+
+  // Start button
+  const pulse = Math.sin(t * 3) * 0.1 + 0.9;
+  ctx.save();
+  ctx.translate(W / 2, 700);
+  ctx.scale(pulse, pulse);
+  ctx.fillStyle = '#FF6B6B';
+  ctx.beginPath(); ctx.roundRect(-80, -22, 160, 44, 22); ctx.fill();
+  ctx.fillStyle = '#FFF8F0';
+  ctx.font = 'bold 18px GameUI, sans-serif';
+  ctx.fillText('START!', 0, 2);
+  ctx.restore();
+
+  ctx.fillStyle = 'rgba(255,255,255,0.4)';
+  ctx.font = '12px GameUI, sans-serif';
+  ctx.fillText('スペースキー or タップで開始', W / 2, 740);
+
+  // Sound note
+  ctx.fillStyle = 'rgba(255,255,255,0.3)';
+  ctx.font = '11px GameUI, sans-serif';
+  ctx.fillText('\u{1F50A} BGM・効果音あり', W / 2, 760);
+}
+
+// ===== GAME OVER =====
+
+function drawGameOverScreen() {
+  drawBackground();
+
+  ctx.fillStyle = 'rgba(11, 26, 46, 0.88)';
+  ctx.beginPath(); ctx.roundRect(40, 180, W - 80, 440, 16); ctx.fill();
+
+  ctx.font = 'bold 36px GameUI, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#FF6B6B';
+  ctx.fillText('GAME OVER', W / 2, 250);
+
+  ctx.font = 'bold 18px GameUI, sans-serif';
+  ctx.fillStyle = '#FFF8F0';
+  ctx.fillText('スコア', W / 2, 300);
+
+  ctx.font = 'bold 48px GameUI, sans-serif';
+  ctx.fillStyle = '#F5C842';
+  ctx.fillText('' + score, W / 2, 350);
+
+  ctx.font = '14px GameUI, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.fillText('最大コンボ: ' + maxCombo + ' | 到達: Q' + (quizIndex + 1), W / 2, 390);
+
+  let rating = 'がんばろう！\u{1F334}';
+  if (score >= 300) rating = 'いいね！\u{1F33A}';
+  if (score >= 600) rating = 'すごい！\u{1F3DD}\u{FE0F}';
+  if (score >= 900) rating = '会計マスター！\u{1F451}';
+  ctx.font = '22px GameUI, sans-serif';
+  ctx.fillStyle = '#2DB84B';
+  ctx.fillText(rating, W / 2, 440);
+
+  drawShimaboo(W / 2, 500, false);
+
+  const t = Date.now() / 1000;
+  const pulse = Math.sin(t * 3) * 0.1 + 0.9;
+  ctx.save();
+  ctx.translate(W / 2, 580);
+  ctx.scale(pulse, pulse);
+  ctx.fillStyle = '#0A7E8C';
+  ctx.beginPath(); ctx.roundRect(-80, -22, 160, 44, 22); ctx.fill();
+  ctx.fillStyle = '#FFF8F0';
+  ctx.font = 'bold 18px GameUI, sans-serif';
+  ctx.fillText('もう一回！', 0, 2);
+  ctx.restore();
+}
+
+// ===== CLEAR SCREEN =====
+
+function drawClearScreen() {
+  drawBackground();
+  const t = Date.now() / 1000;
+
+  // Celebratory particles
+  if (Math.random() < 0.15) {
+    const colors = ['#F5C842', '#FF6B6B', '#2DB84B', '#E91E84', '#4FC3F7'];
+    spawnParticles(Math.random() * W, Math.random() * 200, colors[Math.floor(Math.random() * 5)], 3);
+  }
+
+  ctx.fillStyle = 'rgba(11, 26, 46, 0.88)';
+  ctx.beginPath(); ctx.roundRect(30, 150, W - 60, 500, 16); ctx.fill();
+
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+
+  ctx.font = 'bold 28px GameUI, sans-serif';
+  ctx.fillStyle = '#F5C842';
+  ctx.fillText('\u{1F389}\u{1F389}\u{1F389}', W / 2, 200);
+
+  ctx.font = 'bold 38px GameUI, sans-serif';
+  const cg = ctx.createLinearGradient(0, 230, 0, 280);
+  cg.addColorStop(0, '#F5C842');
+  cg.addColorStop(1, '#FF6B6B');
+  ctx.fillStyle = cg;
+  ctx.fillText('ALL CLEAR!', W / 2, 255);
+
+  ctx.font = 'bold 16px GameUI, sans-serif';
+  ctx.fillStyle = '#FFF8F0';
+  ctx.fillText('全問クリア！すごいぶー\u{1F437}', W / 2, 300);
+
+  ctx.font = 'bold 48px GameUI, sans-serif';
+  ctx.fillStyle = '#F5C842';
+  ctx.fillText('' + score, W / 2, 360);
+
+  ctx.font = '14px GameUI, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.fillText('最大コンボ: ' + maxCombo + ' | 残りライフ: ' + lives, W / 2, 400);
+
+  let rating = '会計の達人！\u{1F451}';
+  if (score >= 1200) rating = '会計の神！\u{1F31F}\u{1F451}\u{1F31F}';
+  ctx.font = 'bold 24px GameUI, sans-serif';
+  ctx.fillStyle = '#2DB84B';
+  ctx.fillText(rating, W / 2, 445);
+
+  drawShimaboo(W / 2, 520, false);
+
+  const pulse = Math.sin(t * 3) * 0.1 + 0.9;
+  ctx.save();
+  ctx.translate(W / 2, 610);
+  ctx.scale(pulse, pulse);
+  ctx.fillStyle = '#0A7E8C';
+  ctx.beginPath(); ctx.roundRect(-80, -22, 160, 44, 22); ctx.fill();
+  ctx.fillStyle = '#FFF8F0';
+  ctx.font = 'bold 18px GameUI, sans-serif';
+  ctx.fillText('もう一回！', 0, 2);
+  ctx.restore();
+}
+
+// ===== GAME LOGIC =====
+
+function startGame() {
+  initAudio();
+  score = 0; lives = 3; combo = 0; maxCombo = 0; quizIndex = 0;
+  beams = []; fruits = []; habus = []; particles = [];
+  shuffledQuizzes = shuffle(quizzes);
+  prevStage = 0;
+  startBGM();
+  checkStageTransition();
+}
+
+function checkStageTransition() {
+  const stage = getStage();
+  if (stage !== prevStage) {
+    prevStage = stage;
+    state = STATE.STAGE_TRANS;
+    stageTransTimer = 120;
+    playSFX('stageclear');
+  } else {
+    startQuiz();
+  }
+}
+
+function startQuiz() {
+  if (quizIndex >= shuffledQuizzes.length) {
+    state = STATE.CLEAR;
+    stopBGM();
+    playSFX('stageclear');
+    return;
+  }
+  currentQuiz = shuffledQuizzes[quizIndex];
+  fruits = [];
+  habus = [];
+
+  const positions = shuffle([W * 0.2, W * 0.5, W * 0.8]);
+  const stage = getStage();
+  const baseSpeed = 0.6 + (stage - 1) * 0.25;
+
+  currentQuiz.a.forEach((answer, i) => {
+    fruits.push({
+      x: positions[i],
+      y: -40 - i * 60,
+      type: answer.fruit,
+      label: answer.label,
+      correct: answer.correct,
+      speed: baseSpeed + Math.random() * 0.3,
+      alive: true
+    });
+  });
+
+  spawnHabu();
+  state = STATE.PLAYING;
+}
+
+function fireBeam() {
+  if (!canFire) return;
+  beams.push({ x: player.x, y: player.y - 35, speed: 8 });
+  canFire = false;
+  playSFX('beam');
+  setTimeout(() => canFire = true, 300);
+}
+
+function update() {
+  if (state === STATE.STAGE_TRANS) {
+    stageTransTimer--;
+    if (stageTransTimer <= 0) startQuiz();
+    return;
+  }
+
+  if (state === STATE.PLAYING) {
+    if (keys.left) player.x = Math.max(30, player.x - player.speed);
+    if (keys.right) player.x = Math.min(W - 30, player.x + player.speed);
+
+    // Beams
+    for (let i = beams.length - 1; i >= 0; i--) {
+      beams[i].y -= beams[i].speed;
+      if (beams[i].y < -10) beams.splice(i, 1);
+    }
+
+    // Habus
+    for (let i = habus.length - 1; i >= 0; i--) {
+      const hb = habus[i];
+      hb.y += hb.speed;
+      if (hb.y > H + 40) { habus.splice(i, 1); continue; }
+
+      // Player collision (ポイント減少、ゲームオーバーにはしない)
+      const dx = hb.x - player.x;
+      const dy = hb.y - player.y;
+      if (Math.sqrt(dx * dx + dy * dy) < 35) {
+        habus.splice(i, 1);
+        score = Math.max(0, score - 50);
+        combo = 0;
+        playSFX('habu');
+        spawnParticles(player.x, player.y, '#FF3333', 15);
+      }
+    }
+
+    // Fruits
+    let allGone = true;
+    fruits.forEach(f => {
+      if (!f.alive) return;
+      allGone = false;
+      f.y += f.speed;
+
+      if (f.y > H - 50) {
+        f.alive = false;
+        if (f.correct) {
+          state = STATE.WRONG;
+          stateTimer = 120;
+          lives--;
+          combo = 0;
+          playSFX('wrong');
+          spawnParticles(f.x, f.y, '#FF6B6B', 10);
+          if (lives <= 0) { state = STATE.GAMEOVER; stopBGM(); }
+        }
+      }
+
+      for (let i = beams.length - 1; i >= 0; i--) {
+        const b = beams[i];
+        const bx = b.x - f.x, by = b.y - f.y;
+        if (Math.sqrt(bx * bx + by * by) < 30) {
+          f.alive = false;
+          beams.splice(i, 1);
+
+          if (f.correct) {
+            combo++;
+            if (combo > maxCombo) maxCombo = combo;
+            score += 100 * combo;
+            state = STATE.CORRECT;
+            stateTimer = 120;
+            playSFX('correct');
+            spawnParticles(f.x, f.y, '#F5C842', 20);
+            spawnParticles(f.x, f.y, '#2DB84B', 10);
+          } else {
+            lives--;
+            combo = 0;
+            state = STATE.WRONG;
+            stateTimer = 120;
+            playSFX('wrong');
+            spawnParticles(f.x, f.y, '#FF6B6B', 15);
+            if (lives <= 0) { state = STATE.GAMEOVER; stopBGM(); }
+          }
+          break;
+        }
+      }
+    });
+
+    if (allGone && state === STATE.PLAYING) {
+      state = STATE.WRONG;
+      stateTimer = 120;
+      lives--; combo = 0;
+      playSFX('wrong');
+      if (lives <= 0) { state = STATE.GAMEOVER; stopBGM(); }
+    }
+  }
+
+  // CORRECT/WRONG: wait for player to press Enter/Space/tap to continue
+  // (no auto-advance — let them read the explanation)
+
+  updateParticles();
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+
+  if (state === STATE.TITLE) { drawTitleScreen(); return; }
+  if (state === STATE.GAMEOVER) { drawGameOverScreen(); drawParticles(); return; }
+  if (state === STATE.CLEAR) { drawClearScreen(); drawParticles(); return; }
+
+  drawBackground();
+
+  // Fruits
+  fruits.forEach(f => {
+    if (f.alive) drawFruit(f.type, f.x, f.y, f.label, f.correct && state === STATE.CORRECT);
+  });
+
+  // Habus
+  habus.forEach(hb => hb.isJellyfish ? drawJellyfish(hb) : drawHabu(hb));
+
+  // Beams
+  beams.forEach(b => drawBeam(b.x, b.y, b.y + 20));
+
+  // Player
+  drawShimaboo(player.x, player.y, beams.length > 0);
+
+  drawParticles();
+  drawHUD();
+  if (currentQuiz && (state === STATE.PLAYING || state === STATE.CORRECT || state === STATE.WRONG))
+    drawQuizQuestion(currentQuiz.q);
+
+  if (state === STATE.CORRECT) drawResultOverlay(true);
+  if (state === STATE.WRONG && lives > 0) drawResultOverlay(false);
+  if (state === STATE.STAGE_TRANS) drawStageTransition();
+}
+
+// ===== GAME LOOP =====
+function gameLoop() { update(); draw(); requestAnimationFrame(gameLoop); }
+
+// ===== INPUT =====
+document.addEventListener('keydown', e => {
+  if (e.key === 'ArrowLeft' || e.key === 'a') keys.left = true;
+  if (e.key === 'ArrowRight' || e.key === 'd') keys.right = true;
+  if (e.key === ' ' || e.key === 'Enter') {
+    e.preventDefault();
+    if (state === STATE.TITLE) startGame();
+    else if (state === STATE.GAMEOVER || state === STATE.CLEAR) { state = STATE.TITLE; stopBGM(); }
+    else if (state === STATE.CORRECT || state === STATE.WRONG) {
+      quizIndex++;
+      checkStageTransition();
+    }
+    else if (state === STATE.PLAYING) fireBeam();
+  }
+});
+document.addEventListener('keyup', e => {
+  if (e.key === 'ArrowLeft' || e.key === 'a') keys.left = false;
+  if (e.key === 'ArrowRight' || e.key === 'd') keys.right = false;
+});
+
+canvas.addEventListener('click', e => {
+  if (state === STATE.TITLE) startGame();
+  else if (state === STATE.GAMEOVER || state === STATE.CLEAR) { state = STATE.TITLE; stopBGM(); }
+  else if (state === STATE.CORRECT || state === STATE.WRONG) { quizIndex++; checkStageTransition(); }
+});
+
+function setupMobileBtn(id, keyName, isFireBtn) {
+  const btn = document.getElementById(id);
+  if (!btn) return;
+  const start = () => {
+    if (isFireBtn) { if (state === STATE.PLAYING) fireBeam(); }
+    else keys[keyName] = true;
+  };
+  const end = () => { if (!isFireBtn) keys[keyName] = false; };
+  btn.addEventListener('touchstart', e => { e.preventDefault(); start(); });
+  btn.addEventListener('touchend', e => { e.preventDefault(); end(); });
+  btn.addEventListener('mousedown', start);
+  btn.addEventListener('mouseup', end);
+  btn.addEventListener('mouseleave', end);
+}
+setupMobileBtn('btn-left', 'left', false);
+setupMobileBtn('btn-right', 'right', false);
+setupMobileBtn('btn-fire', 'fire', true);
+
+// roundRect polyfill
+if (!ctx.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function(x, y, w, h, r) {
+    if (typeof r === 'number') r = [r, r, r, r];
+    this.moveTo(x + r[0], y);
+    this.lineTo(x + w - r[1], y);
+    this.quadraticCurveTo(x + w, y, x + w, y + r[1]);
+    this.lineTo(x + w, y + h - r[2]);
+    this.quadraticCurveTo(x + w, y + h, x + w - r[2], y + h);
+    this.lineTo(x + r[3], y + h);
+    this.quadraticCurveTo(x, y + h, x, y + h - r[3]);
+    this.lineTo(x, y + r[0]);
+    this.quadraticCurveTo(x, y, x + r[0], y);
+    this.closePath();
+  };
+}
+
+gameLoop();
+</script>
